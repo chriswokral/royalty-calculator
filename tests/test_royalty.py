@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests with hand-checked arithmetic."""
 
+import csv
 import json
 import tempfile
 import unittest
@@ -13,16 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from royalty_calculator import (  # noqa: E402
-    AdvanceDeal,
     ArtistTotals,
     ContractTerms,
     aggregate_by_artist,
-    apply_deal_advances,
     apply_recoupment,
-    attribute_recoupment_pro_rata,
     line_royalty,
     run,
-    validate_advances,
     write_statement_csv,
 )
 
@@ -117,13 +114,32 @@ class SampleFileIntegration(unittest.TestCase):
                 stmt,
                 summary,
             )
-            self.assertIn("Total cash payable", text)
             self.assertTrue(stmt.exists())
             self.assertTrue(summary.exists())
-            # deal-alpha pools 75.34 + 103.40 = 178.74; solo recoups 30.00; cash 13.41
-            self.assertIn("178.74", text)
-            self.assertIn("13.41", text)
-            self.assertIn("121.26", text)  # 300.00 - 178.74
+            # Lena Orchid + The Silver Pines share one account.
+            # Earnings after reserve: 75.34 + 43.41 = 118.75.
+            # Opening balances: 50.00 + 30.00 = 80.00.
+            # Recouped = 80.00, closing = 0.00, surplus = 38.75.
+            # Lena: 38.75 * 75.34 / 118.75 = 24.5846... -> 24.58 (half-up).
+            # Pines: 38.75 * 43.41 / 118.75 = 14.1653... -> 14.17 (half-up).
+            # Miles Hollow is separate: earnings after reserve 103.40, opening 40.00,
+            # recouped 40.00, closing 0.00, payable 103.40 - 40.00 = 63.40.
+            # Total paid = 24.58 + 63.40 + 14.17 = 102.15.
+            # Total recouped = 80.00 + 40.00 = 120.00.
+            self.assertIn("Opening balance:", text)
+            self.assertIn("Recouped this period:", text)
+            self.assertIn("Closing balance:", text)
+            self.assertIn("Group: Lena Orchid + The Silver Pines", text)
+            self.assertIn("102.15", text)
+            self.assertIn("120.00", text)
+            self.assertEqual(
+                stmt.read_text(encoding="utf-8"),
+                (self.samples / "royalty_statement.csv").read_text(encoding="utf-8"),
+            )
+            self.assertEqual(
+                text,
+                (self.samples / "royalty_summary.txt").read_text(encoding="utf-8"),
+            )
 
 
 def fx_terms(**overrides):
@@ -239,121 +255,6 @@ class MultiCurrency(unittest.TestCase):
         self.assertEqual(row["fx_converted_revenue"], "162.00")  # 108.00 + 54.00
 
 
-class PerArtistAdvances(unittest.TestCase):
-    """Hand-checked cross-collateralised recoupment and validation."""
-
-    def test_pooled_recoupment_fully_covers_pool(self):
-        # Pool 60 + 40 = 100; advance 500 -> recoup 100, both artists paid 0.
-        by_artist = {
-            "Artist A": ArtistTotals(payable_royalty=Decimal("60.00")),
-            "Artist B": ArtistTotals(payable_royalty=Decimal("40.00")),
-        }
-        deals = [
-            AdvanceDeal(deal_id="pool-1", artists=["Artist A", "Artist B"], advance=Decimal("500"))
-        ]
-        paid, results = apply_deal_advances(by_artist, deals)
-        self.assertEqual(paid, Decimal("0.00"))
-        self.assertEqual(results[0].recouped, Decimal("100.00"))
-        self.assertEqual(results[0].closing, Decimal("400.00"))
-        self.assertEqual(by_artist["Artist A"].advance_recouped, Decimal("60.00"))
-        self.assertEqual(by_artist["Artist B"].advance_recouped, Decimal("40.00"))
-
-    def test_partial_recoupment_leaves_advance_balance(self):
-        # Pool 50 + 50 = 100; advance 35 -> recoup 35, cash 65 split 32.50 each.
-        by_artist = {
-            "Artist A": ArtistTotals(payable_royalty=Decimal("50.00")),
-            "Artist B": ArtistTotals(payable_royalty=Decimal("50.00")),
-        }
-        deals = [AdvanceDeal(deal_id="pool-2", artists=["Artist A", "Artist B"], advance=Decimal("35"))]
-        paid, results = apply_deal_advances(by_artist, deals)
-        self.assertEqual(results[0].recouped, Decimal("35.00"))
-        self.assertEqual(results[0].closing, Decimal("0.00"))
-        self.assertEqual(by_artist["Artist A"].advance_recouped, Decimal("17.50"))
-        self.assertEqual(by_artist["Artist B"].advance_recouped, Decimal("17.50"))
-        self.assertEqual(by_artist["Artist A"].payable_royalty, Decimal("32.50"))
-        self.assertEqual(paid, Decimal("65.00"))
-
-    def test_solo_deal_recoups_partial_and_pays_cash(self):
-        by_artist = {"Solo Act": ArtistTotals(payable_royalty=Decimal("43.41"))}
-        deals = [AdvanceDeal(deal_id="solo", artists=["Solo Act"], advance=Decimal("30.00"))]
-        paid, results = apply_deal_advances(by_artist, deals)
-        self.assertEqual(results[0].recouped, Decimal("30.00"))
-        self.assertEqual(by_artist["Solo Act"].payable_royalty, Decimal("13.41"))
-        self.assertEqual(paid, Decimal("13.41"))
-
-    def test_attribution_remainder_splits_extra_cent(self):
-        # Pool 10.01 + 10.01 = 20.02; recoup 10.01 pro rata -> 5.005 each -> 5.01 + 5.00 = 10.01
-        payables = {"X": Decimal("10.01"), "Y": Decimal("10.01")}
-        attributed = attribute_recoupment_pro_rata(payables, Decimal("10.01"))
-        self.assertEqual(sum(attributed.values()), Decimal("10.01"))
-        self.assertEqual(attributed["X"] + attributed["Y"], Decimal("10.01"))
-        # Half-up gives 5.01 and 5.01 = 10.02; remainder rule removes one cent from Y
-        self.assertIn(attributed["X"], (Decimal("5.00"), Decimal("5.01")))
-
-    def test_artist_not_in_deal_keeps_full_payable(self):
-        by_artist = {
-            "In Deal": ArtistTotals(payable_royalty=Decimal("20.00")),
-            "Free": ArtistTotals(payable_royalty=Decimal("15.00")),
-        }
-        deals = [AdvanceDeal(deal_id="d1", artists=["In Deal"], advance=Decimal("5.00"))]
-        paid, _ = apply_deal_advances(by_artist, deals)
-        self.assertEqual(by_artist["In Deal"].payable_royalty, Decimal("15.00"))
-        self.assertEqual(by_artist["Free"].payable_royalty, Decimal("15.00"))
-        self.assertEqual(paid, Decimal("30.00"))
-
-    def test_artist_in_two_deals_raises(self):
-        by_artist = {"Dup": ArtistTotals(payable_royalty=Decimal("10.00"))}
-        deals = [
-            AdvanceDeal(deal_id="a", artists=["Dup"], advance=Decimal("1")),
-            AdvanceDeal(deal_id="b", artists=["Dup"], advance=Decimal("1")),
-        ]
-        with self.assertRaises(ValueError) as ctx:
-            validate_advances(by_artist, deals)
-        self.assertIn("more than one advance deal", str(ctx.exception))
-
-    def test_unknown_artist_in_deal_raises(self):
-        by_artist = {"Known": ArtistTotals(payable_royalty=Decimal("10.00"))}
-        deals = [AdvanceDeal(deal_id="d1", artists=["Known", "Ghost"], advance=Decimal("5"))]
-        with self.assertRaises(ValueError) as ctx:
-            validate_advances(by_artist, deals)
-        self.assertIn("Ghost", str(ctx.exception))
-        self.assertIn("Unknown artist", str(ctx.exception))
-
-
-class LegacyAdvanceCompatibility(unittest.TestCase):
-    """recoupable_advance FIFO when advances list is absent (unchanged behaviour)."""
-
-    def test_legacy_contract_matches_prior_sample_totals(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            contract = tmp_path / "terms.json"
-            contract.write_text(
-                json.dumps(
-                    {
-                        "royalty_rates": {"streaming": "0.18", "download": "0.22", "physical": "0.15"},
-                        "territory_multipliers": {"US": "1.00", "CA": "0.95", "EU": "0.85", "UK": "0.90"},
-                        "packaging_deduction_pct": "0.10",
-                        "distribution_deduction_pct": "0.05",
-                        "recoupable_advance": "450.00",
-                        "reserve_pct": "0.20",
-                        "statement_currency": "USD",
-                        "fx_rates": {"EUR": "1.08", "GBP": "1.27", "CAD": "0.73"},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            text = run(
-                ROOT / "samples" / "sales_streams.csv",
-                contract,
-                tmp_path / "out.csv",
-                tmp_path / "out.txt",
-            )
-        self.assertIn("Recoupable advance: $450.00", text)
-        self.assertIn("Total applied to recoupment: $    222.15", text)
-        self.assertIn("Advance balance remaining:   $    227.85", text)
-        self.assertIn("Total paid to artists:     $      0.00", text)
-
-
 class BackwardCompatibility(unittest.TestCase):
     def test_csv_without_currency_column_and_terms_without_fx(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,6 +286,454 @@ class BackwardCompatibility(unittest.TestCase):
         self.assertIn("Original revenue:        USD 312.50", text)
         self.assertIn("47.81", text)
         self.assertIn("38.25", text)
+
+
+class AdvanceAccounts(unittest.TestCase):
+    """Per-artist advance accounts and cross-collateral groups.
+
+    Unless a test says otherwise, the royalty rate is 1, packaging and
+    distribution deductions are 0, and the reserve is 0, so earnings after
+    reserve equal the line's net revenue.
+    """
+
+    def _terms(self, **overrides):
+        data = {
+            "royalty_rates": {"streaming": "1"},
+            "territory_multipliers": {"US": "1"},
+            "packaging_deduction_pct": "0",
+            "distribution_deduction_pct": "0",
+            "reserve_pct": "0",
+        }
+        data.update(overrides)
+        return data
+
+    def _run(self, sales, terms):
+        """sales is a list of (artist, net_revenue) rows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sales_path = tmp_path / "sales.csv"
+            with sales_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=["artist", "channel", "territory", "units", "net_revenue"],
+                )
+                writer.writeheader()
+                for artist, net_revenue in sales:
+                    writer.writerow(
+                        {
+                            "artist": artist,
+                            "channel": "streaming",
+                            "territory": "US",
+                            "units": "1",
+                            "net_revenue": net_revenue,
+                        }
+                    )
+            contract_path = tmp_path / "terms.json"
+            contract_path.write_text(json.dumps(terms), encoding="utf-8")
+            statement_path = tmp_path / "statement.csv"
+            summary_path = tmp_path / "summary.txt"
+            text = run(sales_path, contract_path, statement_path, summary_path)
+            with statement_path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+        return rows, text
+
+    def _rows(self, rows):
+        return {row["artist"]: row for row in rows}
+
+    def test_solo_partial_recoupment(self):
+        # Gross royalty = 100.00 * 1 * 1 = 100.00 (no deductions).
+        # Reserve = 100.00 * 0.20 = 20.00.
+        # Earnings after reserve = 100.00 - 20.00 = 80.00.
+        # Opening balance 100.00 is only partly recouped:
+        # recouped = min(80.00, 100.00) = 80.00
+        # closing = 100.00 - 80.00 = 20.00
+        # payable = max(0, 80.00 - 100.00) = 0.00
+        terms = self._terms(
+            reserve_pct="0.20",
+            advances={"Nia Vale": {"opening_balance": "100.00"}},
+        )
+        rows, text = self._run([("Nia Vale", "100.00")], terms)
+        row = self._rows(rows)["Nia Vale"]
+        self.assertEqual(
+            list(row),
+            [
+                "artist",
+                "gross_revenue",
+                "packaging_deduction",
+                "distribution_deduction",
+                "net_for_royalty",
+                "gross_royalty",
+                "reserve_withheld",
+                "payable_royalty",
+                "statement_currency",
+                "original_revenue",
+                "fx_converted_revenue",
+                "advance_account",
+                "opening_balance",
+                "recouped_this_period",
+                "closing_balance",
+            ],
+        )
+        self.assertEqual(row["gross_royalty"], "100.00")
+        self.assertEqual(row["reserve_withheld"], "20.00")
+        self.assertEqual(row["payable_royalty"], "0.00")
+        self.assertEqual(row["advance_account"], "Nia Vale")
+        self.assertEqual(row["opening_balance"], "100.00")
+        self.assertEqual(row["recouped_this_period"], "80.00")
+        self.assertEqual(row["closing_balance"], "20.00")
+        self.assertIn("Account: Nia Vale", text)
+        self.assertIn("  Opening balance:         $    100.00", text)
+        self.assertIn("  Recouped this period:    $     80.00", text)
+        self.assertIn("  Closing balance:         $     20.00", text)
+
+    def test_solo_full_recoupment_with_surplus(self):
+        # Gross royalty = 100.00. Reserve = 100.00 * 0.20 = 20.00.
+        # Earnings after reserve = 80.00. Opening balance = 30.00.
+        # recouped = 30.00, closing = 0.00
+        # payable = 80.00 - 30.00 = 50.00
+        terms = self._terms(
+            reserve_pct="0.20",
+            advances={"Nia Vale": {"opening_balance": "30.00"}},
+        )
+        rows, text = self._run([("Nia Vale", "100.00")], terms)
+        row = self._rows(rows)["Nia Vale"]
+        self.assertEqual(row["reserve_withheld"], "20.00")
+        self.assertEqual(row["payable_royalty"], "50.00")
+        self.assertEqual(row["advance_account"], "Nia Vale")
+        self.assertEqual(row["opening_balance"], "30.00")
+        self.assertEqual(row["recouped_this_period"], "30.00")
+        self.assertEqual(row["closing_balance"], "0.00")
+        self.assertIn("Account: Nia Vale", text)
+        self.assertIn("Total paid to artists:", text)
+        self.assertIn("50.00", text)
+
+    def test_cross_collateral_group_surplus_split(self):
+        # Ash earnings after reserve = 60.00, Bay = 40.00, combined = 100.00.
+        # Openings 20.00 + 10.00 = 30.00 combined balance.
+        # recouped = 30.00, closing = 0.00, surplus = 70.00.
+        # Ash payable = 70.00 * 60 / 100 = 42.00.
+        # Bay payable = 70.00 * 40 / 100 = 28.00.
+        # The rounded shares already sum to 70.00, so no remainder cent moves.
+        # Both rows repeat the shared account figures.
+        terms = self._terms(
+            advances={
+                "Ash": {"opening_balance": "20.00"},
+                "Bay": {"opening_balance": "10.00"},
+            },
+            cross_collateral_groups=[["Ash", "Bay"]],
+        )
+        rows, text = self._run([("Ash", "60.00"), ("Bay", "40.00")], terms)
+        by_artist = self._rows(rows)
+        self.assertEqual(by_artist["Ash"]["payable_royalty"], "42.00")
+        self.assertEqual(by_artist["Bay"]["payable_royalty"], "28.00")
+        for artist in ("Ash", "Bay"):
+            self.assertEqual(by_artist[artist]["advance_account"], "Group: Ash + Bay")
+            self.assertEqual(by_artist[artist]["opening_balance"], "30.00")
+            self.assertEqual(by_artist[artist]["recouped_this_period"], "30.00")
+            self.assertEqual(by_artist[artist]["closing_balance"], "0.00")
+        self.assertIn("Account: Group: Ash + Bay", text)
+        self.assertIn("  Opening balance:         $     30.00", text)
+        self.assertIn("  Recouped this period:    $     30.00", text)
+        self.assertIn("  Closing balance:         $      0.00", text)
+
+    def test_remainder_cent_goes_to_the_largest_earner(self):
+        # Ash, Bay and Cole each earned 1.00. Combined earnings = 3.00.
+        # Openings 0.90 + 1.00 + 1.00 = 2.90.
+        # recouped = 2.90, closing = 0.00, surplus = 0.10.
+        # Raw share = 0.10 * 1 / 3 = 0.0333..., which rounds half-up to 0.03.
+        # 0.03 * 3 = 0.09. The +0.01 difference goes to Ash, alphabetically
+        # first among the tied largest earners.
+        # Payables: Ash 0.04, Bay 0.03, Cole 0.03. Sum = 0.10.
+        terms = self._terms(
+            advances={
+                "Ash": {"opening_balance": "0.90"},
+                "Bay": {"opening_balance": "1.00"},
+                "Cole": {"opening_balance": "1.00"},
+            },
+            cross_collateral_groups=[["Ash", "Bay", "Cole"]],
+        )
+        rows, _text = self._run(
+            [("Ash", "1.00"), ("Bay", "1.00"), ("Cole", "1.00")], terms
+        )
+        by_artist = self._rows(rows)
+        self.assertEqual(by_artist["Ash"]["payable_royalty"], "0.04")
+        self.assertEqual(by_artist["Bay"]["payable_royalty"], "0.03")
+        self.assertEqual(by_artist["Cole"]["payable_royalty"], "0.03")
+        self.assertEqual(by_artist["Ash"]["opening_balance"], "2.90")
+        self.assertEqual(by_artist["Ash"]["recouped_this_period"], "2.90")
+        self.assertEqual(by_artist["Ash"]["closing_balance"], "0.00")
+        self.assertEqual(
+            by_artist["Ash"]["advance_account"], "Group: Ash + Bay + Cole"
+        )
+
+    def test_negative_rounding_difference_reduces_the_largest_share(self):
+        # Earnings 1.00 + 1.00 + 1.00 = 3.00. Opening 2.95. Surplus = 0.05.
+        # Raw share = 0.05 / 3 = 0.01666..., half-up to 0.02.
+        # Sum of rounded shares = 0.06. Difference = -0.01.
+        # Ash's share becomes 0.02 - 0.01 = 0.01. Bay and Cole stay at 0.02.
+        # 0.01 + 0.02 + 0.02 = 0.05.
+        terms = self._terms(
+            advances={
+                "Ash": {"opening_balance": "0.95"},
+                "Bay": {"opening_balance": "1.00"},
+                "Cole": {"opening_balance": "1.00"},
+            },
+            cross_collateral_groups=[["Cole", "Bay", "Ash"]],
+        )
+        rows, _text = self._run(
+            [("Cole", "1.00"), ("Ash", "1.00"), ("Bay", "1.00")], terms
+        )
+        by_artist = self._rows(rows)
+        self.assertEqual(by_artist["Ash"]["payable_royalty"], "0.01")
+        self.assertEqual(by_artist["Bay"]["payable_royalty"], "0.02")
+        self.assertEqual(by_artist["Cole"]["payable_royalty"], "0.02")
+        # The label keeps the order written in the contract, not alphabetical order.
+        self.assertEqual(
+            by_artist["Bay"]["advance_account"], "Group: Cole + Bay + Ash"
+        )
+
+    def test_half_up_overshoot_falls_back_to_rounded_down_shares(self):
+        # Ten artists, 1.00 earnings each, combined earnings = 10.00.
+        # Combined opening balance = 9.95. Surplus = 0.05.
+        # Half-up share = 0.005 -> 0.01. Ten shares sum to 0.10.
+        # Difference = -0.05, and 0.01 - 0.05 = -0.04 would be negative.
+        # Each raw share is therefore rounded down: 0.005 -> 0.00.
+        # The leftover 0.05 goes to Ana, alphabetically first of the tie.
+        names = ["Ana", "Bea", "Cia", "Dee", "Eve", "Fay", "Gia", "Hua", "Ivy", "Jen"]
+        terms = self._terms(
+            advances={"Ana": {"opening_balance": "9.95"}},
+            cross_collateral_groups=[names],
+        )
+        rows, _text = self._run([(name, "1.00") for name in names], terms)
+        by_artist = self._rows(rows)
+        self.assertEqual(by_artist["Ana"]["payable_royalty"], "0.05")
+        for name in names[1:]:
+            self.assertEqual(by_artist[name]["payable_royalty"], "0.00")
+        self.assertEqual(by_artist["Ana"]["recouped_this_period"], "9.95")
+        self.assertEqual(by_artist["Jen"]["closing_balance"], "0.00")
+        paid = sum(Decimal(by_artist[name]["payable_royalty"]) for name in names)
+        self.assertEqual(paid, Decimal("0.05"))
+
+    def test_artist_not_listed_keeps_a_separate_account(self):
+        # Bay is on the sales file and is in neither advances nor a group.
+        # Bay's own account opens at 0.00, recoups 0.00, and pays 25.00.
+        # Ash's opening balance is 10.00 against earnings of 50.00:
+        # recouped = 10.00, closing = 0.00, payable = 40.00.
+        terms = self._terms(advances={"Ash": {"opening_balance": "10.00"}})
+        rows, text = self._run([("Ash", "50.00"), ("Bay", "25.00")], terms)
+        by_artist = self._rows(rows)
+        self.assertEqual(by_artist["Bay"]["advance_account"], "Bay")
+        self.assertEqual(by_artist["Bay"]["opening_balance"], "0.00")
+        self.assertEqual(by_artist["Bay"]["recouped_this_period"], "0.00")
+        self.assertEqual(by_artist["Bay"]["closing_balance"], "0.00")
+        self.assertEqual(by_artist["Bay"]["payable_royalty"], "25.00")
+        self.assertEqual(by_artist["Ash"]["payable_royalty"], "40.00")
+        self.assertEqual(by_artist["Ash"]["recouped_this_period"], "10.00")
+        self.assertIn("Account: Bay", text)
+        self.assertIn("Account: Ash", text)
+
+    def test_artist_absent_from_sales_shows_zero_recouped(self):
+        # Nia Vale is named in advances and has no sales line.
+        # Rim and Sol are a group and also have no sales.
+        # Ash earned 10.00 on a separate account with a zero balance, so
+        # Ash is paid 10.00 and does not recoup anyone else's balance.
+        # Nia: opening 15.00, recouped 0.00, closing 15.00.
+        # Group: openings 4.00 + 6.00 = 10.00, recouped 0.00, closing 10.00.
+        terms = self._terms(
+            advances={
+                "Ash": {"opening_balance": "0.00"},
+                "Nia Vale": {"opening_balance": "15.00"},
+                "Rim": {"opening_balance": "4.00"},
+                "Sol": {"opening_balance": "6.00"},
+            },
+            cross_collateral_groups=[["Rim", "Sol"]],
+        )
+        rows, text = self._run([("Ash", "10.00")], terms)
+        by_artist = self._rows(rows)
+        self.assertEqual(set(by_artist), {"Ash", "Nia Vale", "Rim", "Sol"})
+        nia = by_artist["Nia Vale"]
+        self.assertEqual(nia["gross_revenue"], "0.00")
+        self.assertEqual(nia["payable_royalty"], "0.00")
+        self.assertEqual(nia["advance_account"], "Nia Vale")
+        self.assertEqual(nia["opening_balance"], "15.00")
+        self.assertEqual(nia["recouped_this_period"], "0.00")
+        self.assertEqual(nia["closing_balance"], "15.00")
+        for artist in ("Rim", "Sol"):
+            self.assertEqual(by_artist[artist]["gross_revenue"], "0.00")
+            self.assertEqual(by_artist[artist]["advance_account"], "Group: Rim + Sol")
+            self.assertEqual(by_artist[artist]["opening_balance"], "10.00")
+            self.assertEqual(by_artist[artist]["recouped_this_period"], "0.00")
+            self.assertEqual(by_artist[artist]["closing_balance"], "10.00")
+        self.assertEqual(by_artist["Ash"]["payable_royalty"], "10.00")
+        self.assertEqual(by_artist["Ash"]["recouped_this_period"], "0.00")
+        self.assertIn("Account: Nia Vale", text)
+        self.assertIn("Account: Group: Rim + Sol", text)
+
+    def test_group_member_absent_from_sales_still_appears(self):
+        # Ash earned 60.00. Ghost has no sales. Combined earnings = 60.00.
+        # Openings 20.00 + 10.00 = 30.00.
+        # recouped = 30.00, closing = 0.00, surplus = 30.00.
+        # Ash payable = 30.00 * 60 / 60 = 30.00.
+        # Ghost payable = 30.00 * 0 / 60 = 0.00.
+        terms = self._terms(
+            advances={
+                "Ash": {"opening_balance": "20.00"},
+                "Ghost": {"opening_balance": "10.00"},
+            },
+            cross_collateral_groups=[["Ash", "Ghost"]],
+        )
+        rows, _text = self._run([("Ash", "60.00")], terms)
+        by_artist = self._rows(rows)
+        self.assertEqual(set(by_artist), {"Ash", "Ghost"})
+        self.assertEqual(by_artist["Ghost"]["gross_revenue"], "0.00")
+        self.assertEqual(by_artist["Ghost"]["payable_royalty"], "0.00")
+        self.assertEqual(by_artist["Ash"]["payable_royalty"], "30.00")
+        for artist in ("Ash", "Ghost"):
+            self.assertEqual(by_artist[artist]["advance_account"], "Group: Ash + Ghost")
+            self.assertEqual(by_artist[artist]["opening_balance"], "30.00")
+            self.assertEqual(by_artist[artist]["recouped_this_period"], "30.00")
+            self.assertEqual(by_artist[artist]["closing_balance"], "0.00")
+
+    def test_legacy_single_advance_path(self):
+        # No advances object. Earnings after reserve: Alpha 100.00, Beta 200.00.
+        # The single advance of 150.00 is applied in alphabetical order.
+        # Alpha recoups 100.00 and is paid 0.00.
+        # Beta recoups the remaining 50.00 and is paid 150.00.
+        # Total recouped = 150.00. Advance balance remaining = 0.00.
+        terms = self._terms(recoupable_advance="150.00")
+        rows, text = self._run([("Beta", "200.00"), ("Alpha", "100.00")], terms)
+        by_artist = self._rows(rows)
+        self.assertEqual(by_artist["Alpha"]["payable_royalty"], "0.00")
+        self.assertEqual(by_artist["Beta"]["payable_royalty"], "150.00")
+        self.assertNotIn("advance_account", by_artist["Alpha"])
+        self.assertNotIn("Advance accounts", text)
+        self.assertIn("Recoupable advance: $150.00", text)
+        self.assertIn("Advance balance remaining:", text)
+        self.assertIn("Total applied to recoupment:", text)
+
+    def test_legacy_sample_sales_keep_alphabetical_recoupment(self):
+        # Sample sales and rates, with only recoupable_advance 450.00.
+        # Earnings after reserve: Lena 75.34, Miles 103.40, The Silver Pines 43.41.
+        # Alphabetical order consumes every dollar of that:
+        # 75.34 + 103.40 + 43.41 = 222.15 recouped.
+        # Remaining = 450.00 - 222.15 = 227.85.
+        # Each payable_royalty after recoupment is 0.00.
+        sample = json.loads((ROOT / "samples" / "contract_terms.json").read_text())
+        sample.pop("advances")
+        sample.pop("cross_collateral_groups")
+        sample["recoupable_advance"] = "450.00"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            contract = tmp_path / "terms.json"
+            contract.write_text(json.dumps(sample), encoding="utf-8")
+            statement = tmp_path / "statement.csv"
+            text = run(
+                ROOT / "samples" / "sales_streams.csv",
+                contract,
+                statement,
+                tmp_path / "summary.txt",
+            )
+            with statement.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+        self.assertTrue(all(row["payable_royalty"] == "0.00" for row in rows))
+        self.assertNotIn("advance_account", rows[0])
+        self.assertIn("Advance balance remaining:", text)
+        self.assertIn("222.15", text)
+        self.assertIn("227.85", text)
+
+    def test_per_artist_accounts_ignore_the_single_advance(self):
+        # recoupable_advance 1000.00 would reduce the payable to 0.00 if it
+        # still applied. Earnings after reserve = 100.00 - 20.00 = 80.00.
+        # The per-artist opening balance is 30.00, so payable = 50.00.
+        terms = self._terms(
+            reserve_pct="0.20",
+            recoupable_advance="1000.00",
+            advances={"Nia Vale": {"opening_balance": "30.00"}},
+        )
+        rows, text = self._run([("Nia Vale", "100.00")], terms)
+        self.assertEqual(self._rows(rows)["Nia Vale"]["payable_royalty"], "50.00")
+        self.assertNotIn("Advance balance remaining", text)
+        self.assertNotIn("1000.00", text)
+
+    def test_artist_in_two_groups_is_an_error(self):
+        terms = self._terms(
+            advances={
+                "Ash": {"opening_balance": "1.00"},
+                "Bay": {"opening_balance": "1.00"},
+                "Cole": {"opening_balance": "1.00"},
+            },
+            cross_collateral_groups=[["Ash", "Bay"], ["Bay", "Cole"]],
+        )
+        with self.assertRaises(ValueError) as ctx:
+            ContractTerms.from_dict(terms)
+        self.assertEqual(
+            str(ctx.exception),
+            "Artist 'Bay' is in more than one cross-collateral group",
+        )
+
+    def test_negative_opening_balance_is_an_error(self):
+        terms = self._terms(advances={"Ash": {"opening_balance": "-5.00"}})
+        with self.assertRaises(ValueError) as ctx:
+            ContractTerms.from_dict(terms)
+        self.assertEqual(
+            str(ctx.exception), "Negative opening balance for 'Ash': -5.00"
+        )
+        # -0.004 would round half-up to 0.00 cents. It is still negative.
+        tiny = self._terms(advances={"Ash": {"opening_balance": "-0.004"}})
+        with self.assertRaises(ValueError) as tiny_ctx:
+            ContractTerms.from_dict(tiny)
+        self.assertEqual(
+            str(tiny_ctx.exception),
+            "Negative opening balance for 'Ash': -0.004",
+        )
+        import contextlib
+        from io import StringIO
+
+        from royalty_calculator import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sales = tmp_path / "sales.csv"
+            sales.write_text(
+                "artist,channel,territory,units,net_revenue\nAsh,streaming,US,1,10.00\n",
+                encoding="utf-8",
+            )
+            contract = tmp_path / "terms.json"
+            contract.write_text(json.dumps(terms), encoding="utf-8")
+            errors = StringIO()
+            with contextlib.redirect_stderr(errors):
+                code = main(
+                    [
+                        str(sales),
+                        str(contract),
+                        "-o",
+                        str(tmp_path / "out.csv"),
+                        "-s",
+                        str(tmp_path / "out.txt"),
+                    ]
+                )
+        self.assertEqual(code, 1)
+        self.assertIn("Negative opening balance for 'Ash': -5.00", errors.getvalue())
+
+    def test_duplicate_artist_in_one_group_is_an_error(self):
+        terms = self._terms(
+            cross_collateral_groups=[["Ash", "Ash"]],
+        )
+        with self.assertRaises(ValueError) as ctx:
+            ContractTerms.from_dict(terms)
+        self.assertEqual(
+            str(ctx.exception),
+            "Artist 'Ash' is listed more than once in cross-collateral group 1",
+        )
+
+    def test_group_must_list_two_artists(self):
+        terms = self._terms(cross_collateral_groups=[["Ash"]])
+        with self.assertRaises(ValueError) as ctx:
+            ContractTerms.from_dict(terms)
+        self.assertEqual(
+            str(ctx.exception),
+            "Cross-collateral group 1 must list at least two artists",
+        )
 
 
 if __name__ == "__main__":
