@@ -13,6 +13,7 @@ Command-line tool that reads a synthetic sales and streams register (CSV) plus c
 5. Recoups advances either:
    - **Legacy:** a single `recoupable_advance` applied against all artist payables in alphabetical order until the advance is exhausted; or
    - **Per-artist deals:** optional `advances` list with cross-collateralised recoupment per deal (pooled payable royalties, pro rata attribution).
+6. Checks the sales CSV before calculating and writes a validation report. Any error stops the run before a statement or summary is written.
 
 All bundled data is fictional (synthetic artists and amounts).
 
@@ -20,12 +21,55 @@ All bundled data is fictional (synthetic artists and amounts).
 
 ```bash
 python3 royalty_calculator.py samples/sales_streams.csv samples/contract_terms.json \
-  -o samples/royalty_statement.csv -s samples/royalty_summary.txt
+  -o samples/royalty_statement.csv -s samples/royalty_summary.txt \
+  -r samples/validation_report.txt
 ```
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Sales validation
+
+Before calculating, the tool reads the sales CSV and writes a plain-text validation report. The same report is printed on standard output. Pass `-r` to choose the file (the default is `validation_report.txt`). Line 1 is the header and the first data row is line 2.
+
+Required columns are `artist`, `channel`, `territory`, `units`, and `net_revenue`. A `currency` column is optional. The report lists each problem with its line number:
+
+- a missing required column, reported on line 1
+- a blank artist (spaces only count as blank)
+- a channel that does not match a `royalty_rates` key, after the same trim and lowercasing the calculator uses
+- a territory that does not match a `territory_multipliers` key, after the same trim and uppercasing
+- `units` or `net_revenue` that is not a number, or is negative (zero is allowed)
+- when a `currency` column is present, a code that is not blank, not the statement currency, and not a key of `fx_rates`
+- a later row that is an exact copy of an earlier row (every cell, as written)
+
+A file with no errors is calculated as usual, including `samples/sales_streams.csv`. Errors exit with status 1 and do not write a statement or a summary.
+
+Example. The contract allows channel `streaming`, territory `US`, statement currency `USD`, and FX rate `EUR`.
+
+```csv
+artist,channel,territory,units,net_revenue,currency
+,vinyl,ZZ,-2,10.00,JPY
+Lena Orchid,streaming,US,5,12.50,
+Lena Orchid,streaming,US,5,12.50,
+```
+
+```
+Sales validation report
+=======================
+File: sales.csv
+Rows checked: 3
+Errors: 6
+
+line 2: blank artist
+line 2: unknown channel 'vinyl'
+line 2: unknown territory 'ZZ'
+line 2: units is negative: '-2'
+line 2: unknown currency 'JPY'
+line 4: duplicate of line 3
+```
+
+Line 2's net revenue `10.00` is a valid amount, so it is not listed. Line 3 is a valid row. Line 4 repeats every cell of line 3, so it is a duplicate of line 3.
 
 ## Example output (statement excerpt)
 
@@ -111,3 +155,4 @@ The same rounding rules (`Decimal`, half-up to cents) are used for all lines and
 - Integration tests load `samples/sales_streams.csv` and compare per-artist gross revenue and royalty totals to independently summed expectations.
 - Per-artist advance tests cover pooled recoupment, partial recoupment, cash payable after solo recoupment, pro rata remainder attribution, validation errors, and legacy `recoupable_advance` FIFO (backward compatibility).
 - A CLI integration test runs the full pipeline and checks summary figures for deal recoupment and total cash payable.
+- Sales-validation tests hand-check missing columns, a blank artist, unknown channel and territory, non-numeric and negative units and revenue, unknown currency, exact duplicate rows, and that a valid file keeps the published statement and summary.

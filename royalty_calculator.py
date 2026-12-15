@@ -9,7 +9,7 @@ import json
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -196,6 +196,108 @@ def apply_deal_advances(
         total_paid += totals.payable_royalty
 
     return money(total_paid), deal_results
+
+
+REQUIRED_COLUMNS = ("artist", "channel", "territory", "units", "net_revenue")
+
+
+class SalesValidationError(ValueError):
+    """The sales CSV has validation errors. ``report`` is the full report text."""
+
+    def __init__(self, report: str):
+        super().__init__(report)
+        self.report = report
+
+
+def _number_issue(raw: str | None, label: str) -> str | None:
+    """Return an error fragment when ``raw`` is blank, not numeric, or negative."""
+    text = "" if raw is None else raw.strip()
+    if text == "":
+        return f"{label} is not numeric: ''"
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return f"{label} is not numeric: {text!r}"
+    if not number.is_finite():
+        return f"{label} is not numeric: {text!r}"
+    if number < 0:
+        return f"{label} is negative: {text!r}"
+    return None
+
+
+def _row_signature(row: dict[str, Any], fieldnames: list[str]) -> tuple:
+    """Exact cell text for every column, plus any extra cells past the header."""
+    cells = tuple(row.get(name) for name in fieldnames)
+    extra = row.get(None)
+    if extra:
+        return cells + tuple(extra)
+    return cells
+
+
+def validate_sales(
+    path: Path, terms: ContractTerms
+) -> tuple[str, list[tuple[int, str]]]:
+    """Check a sales CSV. Line 1 is the header; the first data row is line 2.
+
+    Returns the report text and a list of ``(line_number, message)`` errors.
+    A report with no errors does not change any later calculated amount.
+    """
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    issues: list[tuple[int, str]] = []
+    for column in REQUIRED_COLUMNS:
+        if column not in fieldnames:
+            issues.append((1, f"missing required column {column!r}"))
+
+    seen: dict[tuple, int] = {}
+    for line_no, row in enumerate(rows, start=2):
+        if "artist" in fieldnames and not (row.get("artist") or "").strip():
+            issues.append((line_no, "blank artist"))
+        if "channel" in fieldnames:
+            channel = (row.get("channel") or "").strip()
+            if channel.lower() not in terms.royalty_rates:
+                issues.append((line_no, f"unknown channel {channel!r}"))
+        if "territory" in fieldnames:
+            territory = (row.get("territory") or "").strip()
+            if territory.upper() not in terms.territory_multipliers:
+                issues.append((line_no, f"unknown territory {territory!r}"))
+        if "units" in fieldnames:
+            problem = _number_issue(row.get("units"), "units")
+            if problem:
+                issues.append((line_no, problem))
+        if "net_revenue" in fieldnames:
+            problem = _number_issue(row.get("net_revenue"), "net_revenue")
+            if problem:
+                issues.append((line_no, problem))
+        if "currency" in fieldnames:
+            code = (row.get("currency") or "").strip()
+            normalized = code.upper()
+            known = normalized == terms.statement_currency or normalized in terms.fx_rates
+            if normalized and not known:
+                issues.append((line_no, f"unknown currency {code!r}"))
+        signature = _row_signature(row, fieldnames)
+        first_line = seen.get(signature)
+        if first_line is None:
+            seen[signature] = line_no
+        else:
+            issues.append((line_no, f"duplicate of line {first_line}"))
+
+    lines = [
+        "Sales validation report",
+        "=======================",
+        f"File: {path.as_posix()}",
+        f"Rows checked: {len(rows)}",
+        f"Errors: {len(issues)}",
+        "",
+    ]
+    if issues:
+        lines.extend(f"line {line_no}: {message}" for line_no, message in issues)
+    else:
+        lines.append("No errors found.")
+    return "\n".join(lines) + "\n", issues
 
 
 def load_sales(path: Path) -> list[dict[str, str]]:
@@ -420,9 +522,20 @@ def format_summary(
     return "\n".join(lines) + "\n"
 
 
-def run(sales_path: Path, contract_path: Path, statement_path: Path, summary_path: Path) -> str:
+def run(
+    sales_path: Path,
+    contract_path: Path,
+    statement_path: Path,
+    summary_path: Path,
+    report_path: Path | None = None,
+) -> str:
     with contract_path.open(encoding="utf-8") as f:
         terms = ContractTerms.from_dict(json.load(f))
+    report, issues = validate_sales(sales_path, terms)
+    if report_path is not None:
+        report_path.write_text(report, encoding="utf-8")
+    if issues:
+        raise SalesValidationError(report)
     sales = load_sales(sales_path)
     by_artist = aggregate_by_artist(sales, terms)
     deal_results: list[DealRecoupResult] | None = None
@@ -468,13 +581,30 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("royalty_summary.txt"),
         help="Output summary text (default: royalty_summary.txt)",
     )
+    parser.add_argument(
+        "-r",
+        "--report",
+        type=Path,
+        default=Path("validation_report.txt"),
+        help="Sales validation report (default: validation_report.txt)",
+    )
     args = parser.parse_args(argv)
     try:
-        summary = run(args.sales_csv, args.contract_json, args.statement, args.summary)
-        print(summary, end="")
+        summary = run(
+            args.sales_csv,
+            args.contract_json,
+            args.statement,
+            args.summary,
+            report_path=args.report,
+        )
+    except SalesValidationError as exc:
+        print(exc.report, end="")
+        return 1
     except (ValueError, KeyError, json.JSONDecodeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    print(args.report.read_text(encoding="utf-8"), end="")
+    print(summary, end="")
     return 0
 
 
