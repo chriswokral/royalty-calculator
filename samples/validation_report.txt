@@ -1,0 +1,7 @@
+Sales validation report
+=======================
+File: samples/sales_streams.csv
+Rows checked: 9
+Errors: 0
+
+No errors found.
