@@ -12,7 +12,6 @@
   },
   "packaging_deduction_pct": "0.10",
   "distribution_deduction_pct": "0.05",
-  "recoupable_advance": "0",
   "reserve_pct": "0.20",
   "statement_currency": "USD",
   "fx_rates": {
@@ -20,49 +19,18 @@
     "GBP": "1.27",
     "CAD": "0.73"
   },
-  "advances": [
-    {
-      "deal_id": "deal-alpha",
-      "artists": ["Lena Orchid", "Miles Hollow"],
-      "advance": "300.00"
+  "advances": {
+    "Lena Orchid": {
+      "opening_balance": "50.00"
     },
-    {
-      "deal_id": "deal-solo-pines",
-      "artists": ["The Silver Pines"],
-      "advance": "30.00"
+    "Miles Hollow": {
+      "opening_balance": "40.00"
+    },
+    "The Silver Pines": {
+      "opening_balance": "30.00"
     }
+  },
+  "cross_collateral_groups": [
+    ["Lena Orchid", "The Silver Pines"]
   ]
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
